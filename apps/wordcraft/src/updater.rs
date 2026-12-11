@@ -1116,6 +1116,19 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn validate_portable_exe_name(exe_name: &str) -> Result<&str, String> {
+    if exe_name.trim().is_empty()
+        || exe_name.trim() == "."
+        || exe_name.contains("..")
+        || exe_name.contains(['/', '\\', ':'])
+        || exe_name.chars().any(char::is_control)
+    {
+        return Err(format!("invalid portable executable name `{exe_name}`"));
+    }
+    Ok(exe_name)
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn windows_portable_script() -> &'static str {
     r#"param(
     [Parameter(Mandatory=$true)][int]$AppPid,
@@ -1124,29 +1137,96 @@ fn windows_portable_script() -> &'static str {
     [Parameter(Mandatory=$true)][string]$ExeName
 )
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($ExeName) -or $ExeName.Trim() -eq '.' -or $ExeName.Contains('..') -or $ExeName -match '[/\\:\x00-\x1f\x7f-\x9f]') {
+    if ($PSCommandPath) { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }
+    exit 1
+}
 try { Wait-Process -Id $AppPid -Timeout 30 -ErrorAction SilentlyContinue } catch {}
 Start-Sleep -Milliseconds 400
-$stage = Join-Path ([IO.Path]::GetDirectoryName($ZipPath)) ("duylong-word-stage-" + [Guid]::NewGuid().ToString('N'))
+$stageParent = [IO.Path]::GetDirectoryName($ZipPath)
+if (-not $stageParent) { $stageParent = [IO.Path]::GetTempPath() }
+$stage = Join-Path $stageParent ("duylong-word-stage-" + [Guid]::NewGuid().ToString('N'))
 $backups = @()
+$created = @()
 try {
-    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    [IO.Directory]::CreateDirectory($stage) | Out-Null
     Expand-Archive -LiteralPath $ZipPath -DestinationPath $stage -Force
-    $exeFile = Get-ChildItem -LiteralPath $stage -Recurse -Filter $ExeName -File | Select-Object -First 1
-    if (-not $exeFile) { throw "Portable update archive does not contain $ExeName" }
-    $srcDir = $exeFile.Directory.FullName
-    foreach ($item in (Get-ChildItem -LiteralPath $srcDir -File)) {
-        $dest = Join-Path $TargetDir $item.Name
-        if (Test-Path -LiteralPath $dest) {
-            $bak = "$dest.bak"
-            Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
-            Move-Item -LiteralPath $dest -Destination $bak -Force
-            $backups += ,@($dest, $bak)
+    $stageFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File)
+    $guiFile = $stageFiles | Where-Object { $_.Name -ieq 'wordcraft.exe' } | Select-Object -First 1
+    if (-not $guiFile) {
+        $guiFile = $stageFiles | Where-Object { $_.Name -ieq $ExeName } | Select-Object -First 1
+    }
+    if (-not $guiFile) {
+        throw "Portable update archive does not contain wordcraft.exe or $ExeName"
+    }
+    $srcDir = $guiFile.Directory.FullName
+    $isCanonical = ($ExeName -ieq 'wordcraft.exe')
+    $ops = @()
+    $ops += [PSCustomObject]@{ Src = $guiFile.FullName; Dst = (Join-Path $TargetDir $ExeName) }
+    $cliFile = Join-Path $srcDir 'wordcraft-cli.exe'
+    if (Test-Path -LiteralPath $cliFile -PathType Leaf) {
+        $stem = [IO.Path]::GetFileNameWithoutExtension($ExeName)
+        $cliCandidates = if ([string]::IsNullOrWhiteSpace($stem)) {
+            @('wordcraft-cli.exe')
+        } else {
+            @("$stem CLI.exe", "$stem-cli.exe", "${stem}cli.exe", 'wordcraft-cli.exe')
         }
-        Copy-Item -LiteralPath $item.FullName -Destination $dest -Force
+        $seenCli = @{}
+        $matchedCli = $false
+        foreach ($cand in $cliCandidates) {
+            if ([string]::IsNullOrWhiteSpace($cand) -or $cand -ieq $ExeName) { continue }
+            $key = $cand.ToLowerInvariant()
+            if ($seenCli.ContainsKey($key)) { continue }
+            $seenCli[$key] = $true
+            $candPath = Join-Path $TargetDir $cand
+            if (Test-Path -LiteralPath $candPath -PathType Leaf) {
+                $ops += [PSCustomObject]@{ Src = $cliFile; Dst = $candPath }
+                $matchedCli = $true
+            }
+        }
+        if (-not $matchedCli -and $isCanonical) {
+            $ops += [PSCustomObject]@{ Src = $cliFile; Dst = (Join-Path $TargetDir 'wordcraft-cli.exe') }
+        }
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $srcDir -File | Where-Object { $_.Extension -ine '.exe' })) {
+        if ($item.Name -ieq $ExeName) { continue }
+        $dest = Join-Path $TargetDir $item.Name
+        if ($isCanonical -or (Test-Path -LiteralPath $dest -PathType Leaf)) {
+            $ops += [PSCustomObject]@{ Src = $item.FullName; Dst = $dest }
+        }
+    }
+    foreach ($op in $ops) {
+        if (Test-Path -LiteralPath $op.Dst) {
+            $bak = "$($op.Dst).bak"
+            $moved = $false
+            for ($i = 0; $i -lt 10; $i++) {
+                try {
+                    if (Test-Path -LiteralPath $bak) {
+                        Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+                    }
+                    Move-Item -LiteralPath $op.Dst -Destination $bak -Force
+                    $moved = $true
+                    break
+                } catch {
+                    if ($i -eq 9) { throw }
+                    Start-Sleep -Milliseconds 300
+                }
+            }
+            if ($moved) {
+                $backups += ,@($op.Dst, $bak)
+            }
+        } else {
+            $created += $op.Dst
+        }
+    }
+    foreach ($op in $ops) {
+        Copy-Item -LiteralPath $op.Src -Destination $op.Dst -Force
     }
     foreach ($pair in $backups) {
         Remove-Item -LiteralPath $pair[1] -Force -ErrorAction SilentlyContinue
     }
+    $backups = @()
+    $created = @()
     Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
     $launch = Join-Path $TargetDir $ExeName
     if (Test-Path -LiteralPath $launch) {
@@ -1155,13 +1235,25 @@ try {
 } catch {
     foreach ($pair in $backups) {
         if (Test-Path -LiteralPath $pair[1]) {
+            if (Test-Path -LiteralPath $pair[0]) {
+                Remove-Item -LiteralPath $pair[0] -Force -ErrorAction SilentlyContinue
+            }
             Move-Item -LiteralPath $pair[1] -Destination $pair[0] -Force -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($path in $created) {
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         }
     }
     exit 1
 } finally {
-    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $stage) {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($PSCommandPath) {
+        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    }
 }
 "#
 }
@@ -1239,6 +1331,7 @@ fn apply_windows_portable(file: &Path) -> Result<bool, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
     let target_dir = exe.parent().ok_or("cannot determine installation folder")?;
     let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("wordcraft.exe");
+    let exe_name = validate_portable_exe_name(exe_name)?;
     let seq = TEMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let script_path = update_cache_dir()?.join(format!("duylong-portable-update-{}-{seq}.ps1", std::process::id()));
     std::fs::write(&script_path, windows_portable_script()).map_err(|e| format!("cannot write portable update helper: {e}"))?;
@@ -1507,6 +1600,71 @@ mod tests {
         assert!(ps_fetch.contains("UserInfo"));
         assert!(ps_fetch.contains("$uri.Port -ne 443"));
         assert!(ps_fetch.contains("DUYLONG_FETCH_MAX_BYTES"));
+    }
+
+    #[test]
+    fn windows_portable_script_supports_renamed_executables_and_rollback() {
+        // Rust-side portable exe name validation allows spaces/brackets/Unicode and rejects traversal/control chars.
+        for good in ["wordcraft.exe", "Duy Long Word.exe", "Duy Long Word [2026].exe", "Duy Long Văn Bản.exe"] {
+            assert_eq!(validate_portable_exe_name(good).unwrap(), good);
+        }
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../wordcraft.exe",
+            "a..b.exe",
+            "sub/wordcraft.exe",
+            "sub\\wordcraft.exe",
+            "C:wordcraft.exe",
+            "a\0b.exe",
+            "a\nb.exe",
+        ] {
+            assert!(validate_portable_exe_name(bad).is_err(), "must reject {bad:?}");
+        }
+
+        let script = windows_portable_script();
+        assert!(script.is_ascii(), "portable script must stay pure ASCII for Windows PowerShell 5.1");
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(script.contains("[int]$AppPid"));
+        assert!(script.contains("[string]$ZipPath"));
+        assert!(script.contains("[string]$TargetDir"));
+        assert!(script.contains("[string]$ExeName"));
+
+        // Rejects invalid $ExeName before touching files.
+        assert!(script.contains("[string]::IsNullOrWhiteSpace($ExeName)"));
+        assert!(script.contains("$ExeName.Contains('..')"));
+
+        // Locates canonical wordcraft.exe first, then falls back to $ExeName.
+        let canonical_idx = script.find("$_.Name -ieq 'wordcraft.exe'").expect("canonical GUI lookup");
+        let fallback_idx = script.find("$_.Name -ieq $ExeName").expect("fallback GUI lookup");
+        assert!(canonical_idx < fallback_idx, "must search canonical wordcraft.exe before $ExeName fallback");
+
+        // Copies GUI binary into exact running $ExeName and handles renamed CLI candidates.
+        assert!(script.contains("Join-Path $TargetDir $ExeName"));
+        assert!(script.contains("'wordcraft-cli.exe'"));
+        assert!(script.contains("\"$stem CLI.exe\""));
+        assert!(script.contains("\"$stem-cli.exe\""));
+        assert!(script.contains("\"${stem}cli.exe\""));
+        assert!(script.contains("$_.Extension -ine '.exe'"));
+
+        // Every file cmdlet uses -LiteralPath (never wildcard -Path) so spaces and `[` `]` are safe.
+        assert!(script.contains("Expand-Archive -LiteralPath $ZipPath"));
+        assert!(script.contains("Get-ChildItem -LiteralPath"));
+        assert!(script.contains("Test-Path -LiteralPath"));
+        assert!(script.contains("Move-Item -LiteralPath"));
+        assert!(script.contains("Copy-Item -LiteralPath"));
+        assert!(script.contains("Remove-Item -LiteralPath"));
+        assert!(!script.contains(" -Path "), "portable script must use -LiteralPath instead of -Path");
+
+        // Atomic backup, retry on transient locks, rollback of backups + created files, and relaunch.
+        assert!(script.contains("$bak = \"$($op.Dst).bak\""));
+        assert!(script.contains("Start-Sleep -Milliseconds 300"));
+        assert!(script.contains("$backups += ,@($op.Dst, $bak)"));
+        assert!(script.contains("$created += $op.Dst"));
+        assert!(script.contains("foreach ($path in $created)"));
+        assert!(script.contains("Start-Process -FilePath $launch"));
     }
 
     /// Spawn a local HTTP server on 127.0.0.1:0 mapping paths to (status, body).
