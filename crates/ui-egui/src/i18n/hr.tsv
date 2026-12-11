@@ -2699,3 +2699,28 @@ preview	Title	Naslov
 	Type a size in any unit, such as 5 cm or 300 px. The other side follows, so the picture keeps its proportions.	Upišite veličinu u bilo kojoj jedinici, npr. 5 cm ili 300 px. Druga se strana prilagođava pa slika zadržava svoje proporcije.
 
 	Import…	Uvezi…
+
+# In-app auto-updater
+	About DuyLong Word	O programu DuyLong Word
+	Updates	Ažuriranja
+	Automatically check for updates on startup	Automatski provjeri ažuriranja pri pokretanju
+	Check for Updates	Provjeri ažuriranja
+	Checking for updates…	Provjera ažuriranja…
+	You're up to date.	Imate najnoviju verziju.
+	Version {version} is available.	Dostupna je verzija {version}.
+	DuyLong Word {version} is available.	Dostupan je DuyLong Word {version}.
+	Update now	Ažuriraj sada
+	Open download page	Otvori stranicu za preuzimanje
+	Release notes	Bilješke o izdanju
+	Later	Kasnije
+	Downloading DuyLong Word {version}…	Preuzimanje DuyLong Word {version}…
+	Downloading DuyLong Word {version}… {pct}%	Preuzimanje DuyLong Word {version}… {pct}%
+	DuyLong Word {version} is ready to install.	DuyLong Word {version} je spreman za instalaciju.
+	Restart & Install	Ponovno pokreni i instaliraj
+	You have unsaved changes. Save before updating?	Imate nespremljene promjene. Spremiti prije ažuriranja?
+	Save & Update	Spremi i ažuriraj
+	Discard & Update	Odbaci i ažuriraj
+	Update installer opened.	Pokrenut je instalacijski program za ažuriranje.
+	Update failed: {error}	Ažuriranje nije uspjelo: {error}
+	Update check stopped unexpectedly.	Provjera ažuriranja neočekivano je prekinuta.
+	Dismiss	Odbaci

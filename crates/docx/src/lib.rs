@@ -62,6 +62,23 @@ pub const WRONG_PASSWORD: &str = "the password is incorrect";
 /// transform, so this rides in the extension list Word and other readers skip.
 pub(crate) const CANVAS_SPIN_EXT: &str = "urn:wordcraft:canvas-xfrm";
 
+/// Whether `bytes` is a ZIP-packaged WordprocessingML document (`.docx`, `.docm`, `.dotx`,
+/// `.dotm`): starts with a ZIP signature and contains a `word/document.xml` entry
+/// (case-insensitive, leading `/` ignored), inspected from the central directory without
+/// decompressing any part.
+pub fn is_docx(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"PK") {
+        return false;
+    }
+    let Ok(archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return false;
+    };
+    if archive.len() > package::MAX_ENTRIES {
+        return false;
+    }
+    archive.file_names().any(|name| name.trim_start_matches('/').eq_ignore_ascii_case("word/document.xml"))
+}
+
 /// Read a package that may be password-protected ([`is_encrypted`]): it is decrypted with
 /// `password` first. An encrypted package without a password gives
 /// [`DocxError::PasswordRequired`]; a wrong one, [`DocxError::WrongPassword`].
@@ -147,4 +164,31 @@ pub enum DocxError {
     /// (or encrypting failed).
     #[error("encrypted document: {0}")]
     Encryption(String),
+}
+
+#[cfg(test)]
+mod is_docx_tests {
+    use super::*;
+
+    #[test]
+    fn detects_wordprocessingml_zips_and_rejects_others() {
+        let doc_bytes = write(&wordcraft_doc::Document::from_text("Xin chào")).unwrap();
+        assert!(is_docx(&doc_bytes));
+
+        // Case-insensitive and leading-slash part names are recognized.
+        let upper = package::zip_entries(&[("/WORD/Document.XML".to_string(), b"<w:document/>".to_vec())]).unwrap();
+        assert!(is_docx(&upper));
+
+        // A non-Word ZIP (e.g. an XLSX-shaped archive) is rejected.
+        let xlsx = package::zip_entries(&[("xl/workbook.xml".to_string(), b"<workbook/>".to_vec())]).unwrap();
+        assert!(!is_docx(&xlsx));
+
+        // Plain text, empty bytes, truncated ZIP, and encrypted OLE container are rejected.
+        assert!(!is_docx(b""));
+        assert!(!is_docx(b"Name,City\nAda,London\n"));
+        assert!(!is_docx(b"PK\x03\x04truncated"));
+        let enc = encrypt_with_spin_count(&doc_bytes, "secret", 1000).unwrap();
+        assert!(is_encrypted(&enc));
+        assert!(!is_docx(&enc));
+    }
 }

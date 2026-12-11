@@ -2669,12 +2669,16 @@ fn body(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
             ok || cancel
         }
         Dialog::About { tab } => {
-            if (*tab == 1 && !false) || (*tab == 2 && !false) { *tab = 0; }
+            if (*tab == 1 && !false) || (*tab == 2 && !false) {
+                *tab = 0;
+            }
             ui.set_width(660.0);
             ui.horizontal(|ui| {
                 for (i, l) in ["About", "Contributors", "Models"].into_iter().enumerate() {
                     let i = i as u8;
-                    if (i == 1 && !false) || (i == 2 && !false) { continue; }
+                    if (i == 1 && !false) || (i == 2 && !false) {
+                        continue;
+                    }
                     if ui.selectable_label(*tab == i, tl!(l)).clicked() {
                         *tab = i;
                     }
@@ -2682,21 +2686,28 @@ fn body(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
             });
             ui.separator();
             match *tab {
-                1 => { egui::ScrollArea::horizontal().id_salt("craft-about-word-contrib").show(ui, |ui| crate::credits::contributors_ui(ui)); },
-                2 => { egui::ScrollArea::horizontal().id_salt("craft-about-word-models").show(ui, |ui| crate::credits::models_ui(ui)); },
+                1 => {
+                    egui::ScrollArea::horizontal().id_salt("craft-about-word-contrib").show(ui, crate::credits::contributors_ui);
+                }
+                2 => {
+                    egui::ScrollArea::horizontal().id_salt("craft-about-word-models").show(ui, crate::credits::models_ui);
+                }
                 _ => {
                     ui.label(egui::RichText::new(tl!("DuyLong Word")).font(semibold(22.0)));
                     let build = option_env!("WORDCRAFT_BUILD_SHA").map(|s| s.get(..8).unwrap_or(s)).unwrap_or(tl!("development build"));
                     ui.label(crate::i18n::fmt(tl!("Version {version} ({build})"), &[("version", env!("CARGO_PKG_VERSION")), ("build", build)]));
                     // Mô tả About đã được ẩn (chỉ giữ lại thông tin pháp lý bắt buộc).
                     ui.add_space(6.0);
-                                        // Không hiển thị link tùy chọn.
+                    // Không hiển thị link tùy chọn.
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(tl!("MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the WordCraft contributors."))
                             .small()
                             .weak(),
                     );
+                    if app.services.updater.is_some() {
+                        crate::updater::about_controls(app, ui);
+                    }
                 }
             }
             let (ok, cancel) = buttons(ui, tl!("Close"));

@@ -2739,3 +2739,28 @@ template	Letter	Thư
 	Type a size in any unit, such as 5 cm or 300 px. The other side follows, so the picture keeps its proportions.	Nhập kích thước theo đơn vị bất kỳ, ví dụ 5 cm hoặc 300 px. Cạnh còn lại thay đổi theo, nên ảnh giữ nguyên tỷ lệ.
 
 	Import…	Nhập…
+
+# In-app auto-updater
+	About DuyLong Word	Giới thiệu về DuyLong Word
+	Updates	Cập nhật
+	Automatically check for updates on startup	Tự động kiểm tra bản cập nhật khi khởi động
+	Check for Updates	Kiểm tra bản cập nhật
+	Checking for updates…	Đang kiểm tra bản cập nhật…
+	You're up to date.	Bạn đang dùng phiên bản mới nhất.
+	Version {version} is available.	Đã có phiên bản {version}.
+	DuyLong Word {version} is available.	Đã có DuyLong Word {version}.
+	Update now	Cập nhật ngay
+	Open download page	Mở trang tải xuống
+	Release notes	Ghi chú phát hành
+	Later	Để sau
+	Downloading DuyLong Word {version}…	Đang tải xuống DuyLong Word {version}…
+	Downloading DuyLong Word {version}… {pct}%	Đang tải xuống DuyLong Word {version}… {pct}%
+	DuyLong Word {version} is ready to install.	DuyLong Word {version} đã sẵn sàng cài đặt.
+	Restart & Install	Khởi động lại & Cài đặt
+	You have unsaved changes. Save before updating?	Bạn có thay đổi chưa lưu. Lưu trước khi cập nhật?
+	Save & Update	Lưu & Cập nhật
+	Discard & Update	Bỏ thay đổi & Cập nhật
+	Update installer opened.	Đã mở trình cài đặt bản cập nhật.
+	Update failed: {error}	Cập nhật thất bại: {error}
+	Update check stopped unexpectedly.	Quá trình kiểm tra bản cập nhật đã dừng đột ngột.
+	Dismiss	Đóng

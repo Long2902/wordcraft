@@ -1,5 +1,5 @@
-//! Mailings tab: mail merge (recipients from CSV/JSON or an Excel/OpenDocument spreadsheet,
-//! filtered and sorted; merge fields, preview, finish), envelopes and labels.
+//! Mailings tab: mail merge (recipients from CSV/JSON, an Excel/OpenDocument spreadsheet,
+//! or a `.docx` Word table, filtered and sorted; merge fields, preview, finish), envelopes and labels.
 
 use serde_json::{Value, json};
 use wordcraft_doc::para::InlineObject;
@@ -342,7 +342,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"kind": "letters|emails|envelopes|labels|directory|normal"}"#)
         .pure(),
         CommandSpec::new("mailings.recipients", "Select Recipients", "Mailings › Start Mail Merge", recipients)
-            .params(r#"{"csv"?: string, "path"?: string (.csv/.tsv/.txt, or a .xlsx/.xlsm/.xls/.ods workbook), "data"?: base64 (a file's bytes, as for path), "encoding"?: string (a text list's encoding, e.g. "gbk", "big5", "shift_jis", "utf-16le"; default: detected), "sheet"?: name | number (1 = first; a workbook with several sheets and no sheet answers {"sheets": [...], "chooseSheet": true} and loads nothing), "headers"?: bool (default true: the first non-blank row names the fields; false: fields are Column 1…N), "rows"?: [{field: value}] | [[value]], "fields"?: [string] (column order; required with array rows)}"#)
+            .params(r#"{"csv"?: string, "path"?: string (.csv/.tsv/.txt, a .xlsx/.xlsm/.xls/.ods workbook, or a .docx document whose first table lists the recipients), "data"?: base64 (a file's bytes, as for path), "encoding"?: string (a text list's encoding, e.g. "gbk", "big5", "shift_jis", "utf-16le"; default: detected), "sheet"?: name | number (1 = first; a workbook with several sheets and no sheet answers {"sheets": [...], "chooseSheet": true} and loads nothing), "headers"?: bool (default true: the first non-blank row names the fields; false: fields are Column 1…N), "rows"?: [{field: value}] | [[value]], "fields"?: [string] (column order; required with array rows)}"#)
             .pure(),
         CommandSpec::new("mailings.editRecipients", "Edit Recipient List", "Mailings › Start Mail Merge", |s, v| {
             if v.get("rows").and_then(Value::as_array).is_some() {
@@ -477,7 +477,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn quote(f: &str) -> String {
-    if f.contains(' ') { format!("\"{f}\"") } else { f.to_string() }
+    if f.is_empty() || f.chars().any(char::is_whitespace) { format!("\"{f}\"") } else { f.to_string() }
 }
 
 fn insert_field(s: &mut Session, instr: &str, placeholder: &str) -> CmdResult {
@@ -595,6 +595,7 @@ fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<St
 
 fn recipients(s: &mut Session, v: &Value) -> CmdResult {
     let mut sheet = Value::Null;
+    let headers_flag = p::bool(v, "headers").unwrap_or(true);
     let (headers, rows) = if let Some(arr) = v.get("rows").and_then(Value::as_array) {
         table_from_rows(v.get("fields").and_then(Value::as_array), arr)?
     } else {
@@ -613,7 +614,8 @@ fn recipients(s: &mut Session, v: &Value) -> CmdResult {
             // separated export named .xls, as some programs write).
             let named = ext.as_deref().is_some_and(wordcraft_formats::sheet::is_extension);
             let text = wordcraft_formats::txt::is_text(&bytes);
-            let spreadsheet = wordcraft_formats::sheet::detect(&bytes).is_some() || (named && !text);
+            let detected_sheet = wordcraft_formats::sheet::detect(&bytes).is_some();
+            let spreadsheet = detected_sheet || (named && !text);
             if named && !spreadsheet {
                 let text = decode(&bytes, v)?;
                 let text = text.trim_start().trim_start_matches('\u{feff}');
@@ -630,6 +632,11 @@ fn recipients(s: &mut Session, v: &Value) -> CmdResult {
                     ));
                 }
             }
+            let named_docx = ext.as_deref().is_some_and(|e| matches!(e, "docx" | "docm" | "dotx" | "dotm"));
+            if !spreadsheet && wordcraft_docx::is_encrypted(&bytes) {
+                return Err(CmdError::Failed("this Word document is password-protected; remove password protection and select it again".into()));
+            }
+            let is_docx = !spreadsheet && (named_docx || (!detected_sheet && wordcraft_docx::is_docx(&bytes)));
             if spreadsheet {
                 use wordcraft_formats::sheet::{Pick, read_rows, sheet_names};
                 let pick = match v.get("sheet") {
@@ -655,11 +662,13 @@ fn recipients(s: &mut Session, v: &Value) -> CmdResult {
                 };
                 sheet = json!(chosen);
                 rows
+            } else if is_docx {
+                extract_docx_table(&bytes, headers_flag)?
             } else {
                 parse_csv(&decode(&bytes, v)?)
             }
         };
-        header_split(all, p::bool(v, "headers").unwrap_or(true))?
+        header_split(all, headers_flag)?
     };
     s.merge.headers = headers;
     s.merge.source = rows.clone();
@@ -675,6 +684,89 @@ fn recipients(s: &mut Session, v: &Value) -> CmdResult {
     Ok(r)
 }
 
+/// Longest cell text extracted from a `.docx` recipient table, in characters.
+const MAX_DOCX_CELL_CHARS: usize = 32_768;
+/// Maximum nested table recursion depth inside a `.docx` cell.
+const MAX_DOCX_NESTED_DEPTH: usize = 8;
+
+/// Collect non-empty paragraph text lines from a cell's blocks (accepting tracked changes via
+/// [`Paragraph::final_text`], stripping page/column breaks, recursing nested tables up to depth 8).
+fn collect_docx_cell_lines(blocks: &Blocks, depth: usize, out: &mut Vec<String>) {
+    for b in blocks {
+        match &**b {
+            Block::Para(p) => {
+                let text = p.final_text().replace([wordcraft_doc::para::PAGE_BREAK, wordcraft_doc::para::COLUMN_BREAK], "");
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Block::Table(nested) if depth < MAX_DOCX_NESTED_DEPTH => {
+                for row in &nested.rows {
+                    for cell in &row.cells {
+                        if cell.props.vmerge != wordcraft_doc::props::VMerge::Continue {
+                            collect_docx_cell_lines(&cell.blocks, depth + 1, out);
+                        }
+                    }
+                }
+            }
+            Block::Table(_) => {}
+        }
+    }
+}
+
+/// Extract display text from a `.docx` table cell, trimmed and capped at [`MAX_DOCX_CELL_CHARS`].
+fn docx_cell_text(blocks: &Blocks) -> String {
+    let mut lines = Vec::new();
+    collect_docx_cell_lines(blocks, 0, &mut lines);
+    let joined = lines.join("\n");
+    let trimmed = joined.trim();
+    if trimmed.chars().count() > MAX_DOCX_CELL_CHARS { trimmed.chars().take(MAX_DOCX_CELL_CHARS).collect() } else { trimmed.to_string() }
+}
+
+/// Extract the first non-empty table from a `.docx` Word document as mail-merge rows.
+fn extract_docx_table(bytes: &[u8], normalize_header: bool) -> Result<Vec<Vec<String>>, CmdError> {
+    let doc = wordcraft_docx::read(bytes).map_err(|e| CmdError::Failed(e.to_string()))?;
+    for block in &doc.body {
+        let Block::Table(table) = &**block else { continue };
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for row in &table.rows {
+            if rows.len() > MAX_RECORDS {
+                break;
+            }
+            let mut cells: Vec<String> = Vec::new();
+            let before = (row.props.grid_before.min(MAX_FIELDS as u32)) as usize;
+            cells.resize(before, String::new());
+            for cell in &row.cells {
+                if cells.len() >= MAX_FIELDS {
+                    break;
+                }
+                let text = if cell.props.vmerge == wordcraft_doc::props::VMerge::Continue { String::new() } else { docx_cell_text(&cell.blocks) };
+                cells.push(text);
+                let extra = cell.span().saturating_sub(1).min(MAX_FIELDS.saturating_sub(cells.len()));
+                cells.resize(cells.len() + extra, String::new());
+            }
+            if cells.iter().any(|c| !c.is_empty()) {
+                rows.push(cells);
+            }
+        }
+        let max_cols = rows.iter().filter_map(|r| r.iter().rposition(|c| !c.is_empty()).map(|i| i + 1)).max().unwrap_or(0);
+        if max_cols == 0 {
+            continue;
+        }
+        for r in &mut rows {
+            r.resize(max_cols, String::new());
+        }
+        if normalize_header && let Some(first) = rows.first_mut() {
+            for h in first.iter_mut() {
+                *h = h.split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+        }
+        return Ok(rows);
+    }
+    Err(CmdError::Failed("no table with recipient data was found in the Word document".into()))
+}
+
 /// A text recipient list's characters: in `encoding` when given (a label such as `gbk`,
 /// `big5`, `shift_jis`, `utf-16le`, `windows-1251`), else as detected (UTF-8 or UTF-16 by BOM or
 /// shape, else the legacy encoding the bytes look like: GBK, Big5, Shift_JIS, Windows-1252…).
@@ -686,7 +778,7 @@ fn decode(bytes: &[u8], v: &Value) -> Result<String, CmdError> {
 }
 
 /// File extensions Select Recipients › Use an Existing List… opens.
-pub const RECIPIENT_EXTENSIONS: &[&str] = &["csv", "tsv", "txt", "xlsx", "xlsm", "xls", "ods"];
+pub const RECIPIENT_EXTENSIONS: &[&str] = &["csv", "tsv", "txt", "xlsx", "xlsm", "xls", "ods", "docx"];
 
 /// Whether a file name is a spreadsheet read as a recipient list (.xlsx, .xlsm, .xls, .ods).
 pub fn is_spreadsheet_name(name: &str) -> bool {
@@ -1905,5 +1997,164 @@ mod tests {
         assert!(s.merge.rows.is_empty());
         assert!(s.run("mailings.finish", &json!({})).is_err());
         assert!(s.run("mailings.editRecipients", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn quote_round_trips_with_mergefield_name() {
+        assert_eq!(quote("Name"), "Name");
+        assert_eq!(quote("Họ tên"), "\"Họ tên\"");
+        assert_eq!(quote("Col\t1"), "\"Col\t1\"");
+        assert_eq!(quote("Col\u{00A0}1"), "\"Col\u{00A0}1\"");
+        assert_eq!(quote(""), "\"\"");
+        // Embedded quotes without whitespace stay unquoted so `mergefield_name` doesn't truncate at `"`.
+        assert_eq!(quote("A\"B"), "A\"B");
+
+        for field in ["Name", "Họ tên", "Col\t1", "Col\u{00A0}1", "", "A\"B"] {
+            let instr = format!("MERGEFIELD {}", quote(field));
+            assert_eq!(mergefield_name(&instr).as_deref(), Some(field), "round-trip failed for {field:?}");
+        }
+    }
+
+    #[test]
+    fn recipients_from_docx_table_vietnamese_merges_and_finish() {
+        use std::sync::Arc;
+        use wordcraft_doc::para::Run;
+        use wordcraft_doc::props::{CellProps, RowProps, VMerge};
+        use wordcraft_doc::table::{Cell, Row};
+
+        assert!(super::RECIPIENT_EXTENSIONS.contains(&"docx"));
+        assert!(!super::is_spreadsheet_name("danh-sach.docx"));
+
+        let mut doc = Document::new();
+        let rev_id = doc.revisions.len() as u32;
+        doc.revisions.push(wordcraft_doc::Revision {
+            kind: wordcraft_doc::RevisionKind::Delete,
+            author: "Reviewer".into(),
+            date: "2026-04-01T00:00:00Z".into(),
+            move_name: None,
+        });
+
+        // Title paragraph above the table and an empty table that must be skipped.
+        let empty_tbl = Table::new(2, 2, 300.0);
+
+        let mut tbl = Table::new(1, 5, 450.0);
+        tbl.grid = vec![60.0, 120.0, 100.0, 100.0, 70.0];
+        tbl.rows.clear();
+
+        // Row 0: multi-line Vietnamese header + trailing empty column (col 4 is empty everywhere).
+        let mut h_name = Cell::empty();
+        h_name.blocks =
+            vec![para_block(Paragraph::with_text("Họ và", CharProps::default())), para_block(Paragraph::with_text("tên", CharProps::default()))];
+        let mut h_city = Cell::with_text("Tỉnh /\nThành phố");
+        h_city.props.span = 1;
+        tbl.rows.push(Row {
+            props: RowProps::default(),
+            cells: vec![Cell::with_text("STT"), h_name, h_city, Cell::with_text("Ghi chú"), Cell::empty()],
+            controls: Default::default(),
+        });
+
+        // Blank row inside table (must be skipped).
+        tbl.rows.push(Row {
+            props: RowProps::default(),
+            cells: vec![Cell::empty(), Cell::empty(), Cell::empty(), Cell::empty(), Cell::empty()],
+            controls: Default::default(),
+        });
+
+        // Row 1: tracked deletion in name cell (must be skipped via final_text) + VMerge::Restart in city + trailing blank col.
+        let mut p_del = Paragraph::new();
+        p_del.text = "Nguyễn Cũ Văn An".to_string();
+        p_del.runs = vec![
+            Run { len: "Nguyễn ".len(), props: CharProps::default() },
+            Run { len: "Cũ ".len(), props: CharProps { del: Some(rev_id), ..Default::default() } },
+            Run { len: "Văn An".len(), props: CharProps::default() },
+        ];
+        let mut c_name1 = Cell::empty();
+        c_name1.blocks = vec![para_block(p_del)];
+        let mut c_city1 = Cell::with_text("Hà Nội");
+        c_city1.props.vmerge = VMerge::Restart;
+        // Cell with page/column breaks that must be stripped.
+        let c_note1 = Cell::with_text("Ưu\u{000C} tiên\u{000E}");
+        tbl.rows.push(Row {
+            props: RowProps::default(),
+            cells: vec![Cell::with_text("1"), c_name1, c_city1, c_note1, Cell::empty()],
+            controls: Default::default(),
+        });
+
+        // Row 2: VMerge::Continue in city (must read as "") + horizontal span=2 on col 0..1.
+        let mut c_span = Cell::with_text("2 - Trần Thị Bình");
+        c_span.props = CellProps { span: 2, ..Default::default() };
+        let mut c_city2 = Cell::with_text("ignored continued text");
+        c_city2.props.vmerge = VMerge::Continue;
+        tbl.rows.push(Row {
+            props: RowProps::default(),
+            cells: vec![c_span, c_city2, Cell::with_text("Đà Nẵng"), Cell::empty()],
+            controls: Default::default(),
+        });
+
+        // Row 3: grid_before = 1 shifts cells right by 1 column.
+        let p_grid = RowProps { grid_before: 1, ..Default::default() };
+        tbl.rows.push(Row {
+            props: p_grid,
+            cells: vec![Cell::with_text("Lê Minh Châu"), Cell::with_text("TP.HCM"), Cell::with_text("OK"), Cell::empty()],
+            controls: Default::default(),
+        });
+
+        doc.body = vec![
+            para_block(Paragraph::with_text("DANH SÁCH KHÁCH MỜI", CharProps::default())),
+            Arc::new(Block::Table(empty_tbl)),
+            Arc::new(Block::Table(tbl)),
+        ];
+
+        let bytes = wordcraft_docx::write(&doc).unwrap();
+        let encoded = b64(&bytes);
+
+        // Load by content (no path) AND by path (.docx).
+        let mut s = Session::new(Document::new());
+        let r = s.run("mailings.recipients", &json!({"data": encoded})).unwrap();
+        assert_eq!(r, json!({"fields": ["STT", "Họ và tên", "Tỉnh / Thành phố", "Ghi chú"], "records": 3}));
+        assert_eq!(s.merge.rows[0], vec!["1", "Nguyễn Văn An", "Hà Nội", "Ưu tiên"]);
+        assert_eq!(s.merge.rows[1], vec!["2 - Trần Thị Bình", "", "", "Đà Nẵng"]);
+        assert_eq!(s.merge.rows[2], vec!["", "Lê Minh Châu", "TP.HCM", "OK"]);
+
+        // Insert merge fields with Vietnamese spaced header names and Finish & Merge.
+        s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+        s.run("text.insert", &json!({"text": "Kính gửi: "})).unwrap();
+        s.run("mailings.insertField", &json!({"field": "Họ và tên"})).unwrap();
+        s.run("text.insert", &json!({"text": " - "})).unwrap();
+        s.run("mailings.insertField", &json!({"field": "Tỉnh / Thành phố"})).unwrap();
+        let chk = s.run("mailings.checkErrors", &json!({})).unwrap();
+        assert_eq!(chk["ok"], true);
+        let merged = s.run("mailings.finish", &json!({})).unwrap();
+        assert_eq!(merged["records"], 3);
+        let body = s.doc.plain_text(StoryRef::Body);
+        assert!(body.contains("Kính gửi: Nguyễn Văn An - Hà Nội"), "{body}");
+        assert!(body.contains("Kính gửi: Lê Minh Châu - TP.HCM"), "{body}");
+
+        // headers: false keeps raw rows (no header normalization) and names fields Column 1..4.
+        let mut s2 = Session::new(Document::new());
+        let r2 = s2.run("mailings.recipients", &json!({"path": "danh-sach.docx", "data": encoded, "headers": false})).unwrap();
+        assert_eq!(r2["fields"], json!(["Column 1", "Column 2", "Column 3", "Column 4"]));
+        assert_eq!(r2["records"], 4);
+        assert_eq!(s2.merge.rows[0][1], "Họ và\ntên");
+    }
+
+    #[test]
+    fn recipients_from_docx_errors_for_no_table_and_encrypted() {
+        let no_tbl_doc = Document::from_text("Chỉ có đoạn văn bản, không có bảng nào.");
+        let no_tbl_bytes = wordcraft_docx::write(&no_tbl_doc).unwrap();
+        let mut s = Session::new(Document::new());
+        let err = s.run("mailings.recipients", &json!({"path": "plain.docx", "data": b64(&no_tbl_bytes)})).unwrap_err();
+        assert!(matches!(err, CmdError::Failed(ref m) if m.contains("no table with recipient data")), "{err}");
+
+        // Also when passed by content alone (no path): must NOT fall through to parse_csv!
+        let err_content = s.run("mailings.recipients", &json!({"data": b64(&no_tbl_bytes)})).unwrap_err();
+        assert!(matches!(err_content, CmdError::Failed(ref m) if m.contains("no table with recipient data")), "{err_content}");
+
+        // Encrypted .docx returns clear password-protection error (with or without path).
+        let enc_bytes = wordcraft_docx::encrypt_with_spin_count(&no_tbl_bytes, "secret", 1000).unwrap();
+        let err_enc_named = s.run("mailings.recipients", &json!({"path": "secret.docx", "data": b64(&enc_bytes)})).unwrap_err();
+        assert!(matches!(err_enc_named, CmdError::Failed(ref m) if m.contains("password")), "{err_enc_named}");
+        let err_enc_raw = s.run("mailings.recipients", &json!({"data": b64(&enc_bytes)})).unwrap_err();
+        assert!(matches!(err_enc_raw, CmdError::Failed(ref m) if m.contains("password")), "{err_enc_raw}");
     }
 }

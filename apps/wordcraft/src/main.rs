@@ -23,6 +23,8 @@ mod print;
 mod region;
 #[cfg(target_os = "macos")]
 mod traffic_lights;
+#[cfg(not(target_arch = "wasm32"))]
+mod updater;
 
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::{
@@ -250,6 +252,8 @@ fn services(file_dialog: file_dialogs::Hook, ctx: &egui::Context) -> Services {
         set_clipboard_html: Some(Box::new(clipboard::set_html)),
         clipboard_rtf: Some(Box::new(clipboard::rtf)),
         clipboard_formats: Some(Box::new(clipboard::formats)),
+        #[cfg(not(target_arch = "wasm32"))]
+        updater: Some(updater::service()),
         ..Default::default()
     }
 }
@@ -427,6 +431,10 @@ fn main() -> eframe::Result {
             let mut app = WordApp::new(session, services(file_dialog, &cc.egui_ctx));
             load_prefs(&mut app);
             load_user_dictionary(&mut app);
+            #[cfg(not(target_arch = "wasm32"))]
+            if prefs_enabled() && control_port.is_none() && app.ui.auto_check_updates && std::env::var_os("DUYLONG_DISABLE_AUTO_UPDATE").is_none() {
+                app.update_ui.trigger_startup_check();
+            }
             // A region chosen in File › Options replaces the system's for the first blank
             // document too (#838).
             if !sample && app.session.prefs.region.is_some() {

@@ -1,0 +1,192 @@
+name: DuyLong Word Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.9.0; must match Cargo.toml workspace version; empty uses v<Cargo.toml version>)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: duylong-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install WiX Toolset v5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:USERPROFILE '.dotnet\tools'
+          if (-not (Test-Path -LiteralPath (Join-Path $tools 'wix.exe'))) {
+            dotnet tool install --global wix --version 5.0.2
+            if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed" }
+          }
+          $env:PATH = "$tools;$env:PATH"
+          Add-Content -Path $env:GITHUB_PATH -Value $tools
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix UI extension install failed" }
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix Util extension install failed" }
+
+      - name: Resolve and validate release tag and version
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inPkg = $false
+          $cargoVersion = ''
+          foreach ($line in Get-Content -LiteralPath 'Cargo.toml') {
+            if ($line -match '^\s*\[') { $inPkg = ($line.Trim() -eq '[workspace.package]'); continue }
+            if ($inPkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $cargoVersion = $Matches[1]; break }
+          }
+          if (-not $cargoVersion) { throw 'Could not determine [workspace.package] version from Cargo.toml' }
+
+          $rawTag = ''
+          if ($env:EVENT_NAME -eq 'push' -and $env:REF_TYPE -eq 'tag') {
+            $rawTag = $env:REF_NAME.Trim()
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $rawTag = $env:INPUT_TAG.Trim()
+          } else {
+            $rawTag = "v$cargoVersion"
+          }
+
+          if ($rawTag -notmatch '^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid SemVer release tag: $rawTag"
+          }
+          $ver = if ($rawTag.StartsWith('v')) { $rawTag.Substring(1) } else { $rawTag }
+          $tag = "v$ver"
+          if ($ver -ne $cargoVersion) {
+            throw "Release tag version ($ver) does not match [workspace.package] version in Cargo.toml ($cargoVersion)"
+          }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_TAG=$tag"
+          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_VERSION=$ver"
+          Write-Output "Resolved release tag=$tag version=$ver (matches Cargo.toml)"
+
+      - name: Build and package Windows x64 MSI and portable ZIP
+        shell: pwsh
+        env:
+          WORDCRAFT_VERSION: ${{ env.RELEASE_VERSION }}
+          WORDCRAFT_BUILD_SHA: ${{ github.sha }}
+          WORKSPACE_DIR: ${{ github.workspace }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:DIST = Join-Path $env:WORKSPACE_DIR 'dist\release'
+          & pwsh -NoProfile -File packaging/windows/package.ps1 -Arch x64
+          if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        env:
+          WORKSPACE_DIR: ${{ github.workspace }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:WORKSPACE_DIR 'dist\release'
+          $files = Get-ChildItem -LiteralPath $dist -File |
+            Where-Object { $_.Extension -in @('.msi', '.zip') } |
+            Sort-Object Name
+          if ($files.Count -lt 2) {
+            throw "Expected both .msi and -portable.zip in $dist, found $($files.Count) file(s)"
+          }
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $sumsPath = Join-Path $dist 'SHA256SUMS.txt'
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n", $utf8NoBom)
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: duylong-word-${{ env.RELEASE_VERSION }}-windows-x64
+          path: |
+            dist/release/*.msi
+            dist/release/*-portable.zip
+            dist/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create or update GitHub Release atomically
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+          RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
+          TARGET_COMMIT: ${{ github.sha }}
+          WORKSPACE_DIR: ${{ github.workspace }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:WORKSPACE_DIR 'dist\release'
+          $msi = Get-ChildItem -LiteralPath $dist -Filter '*.msi' -File | Select-Object -First 1 -ExpandProperty FullName
+          $zip = Get-ChildItem -LiteralPath $dist -Filter '*-portable.zip' -File | Select-Object -First 1 -ExpandProperty FullName
+          $sums = Join-Path $dist 'SHA256SUMS.txt'
+          if (-not $msi -or -not $zip -or -not (Test-Path -LiteralPath $sums)) {
+            throw "Missing required release assets in $dist"
+          }
+          $assets = @($msi, $zip, $sums)
+
+          $prevEap = $ErrorActionPreference
+          $prevNative = $PSNativeCommandUseErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & gh release view $env:RELEASE_TAG 1>$null 2>$null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          $PSNativeCommandUseErrorActionPreference = $prevNative
+
+          if (-not $exists) {
+            $createArgs = @(
+              'release', 'create', $env:RELEASE_TAG,
+              '--draft',
+              '--target', $env:TARGET_COMMIT,
+              '--title', "DuyLong Word $env:RELEASE_TAG",
+              '--generate-notes'
+            )
+            if ($env:RELEASE_VERSION -like '*-*') {
+              $createArgs += '--prerelease'
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create --draft failed" }
+          }
+
+          & gh release upload "$env:RELEASE_TAG" @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+
+          & gh release edit "$env:RELEASE_TAG" --draft=false
+          if ($LASTEXITCODE -ne 0) { throw "gh release edit --draft=false failed" }

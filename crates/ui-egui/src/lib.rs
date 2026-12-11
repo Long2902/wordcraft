@@ -80,6 +80,7 @@ pub mod table_pen;
 pub mod table_resize;
 pub mod table_ruler;
 pub mod theme;
+pub mod updater;
 pub mod widgets;
 pub mod window_close;
 pub mod window_geometry;
@@ -171,6 +172,8 @@ pub struct Services {
     /// `xdg-mime`. `None` (web, macOS) hides the button; macOS shows how to do it in Finder
     /// instead. An error means nothing changed.
     pub make_default_app: Option<Box<dyn Fn() -> Result<DefaultApp, String>>>,
+    /// Desktop: in-app auto-updater checking GitHub Releases (`None` on web and in tests with `Services::default()`).
+    pub updater: Option<updater::UpdaterService>,
 }
 
 /// How Save in the Save Changes prompt went.
@@ -338,6 +341,13 @@ pub struct UiState {
     pub update_fields_before_print: bool,
     /// The custom dictionary (File › Options › Proofing, Add to Dictionary), kept between runs.
     pub dictionary: Vec<String>,
+    /// Automatically check GitHub Releases for a newer version of DuyLong Word on startup.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// The ribbon tab the app opens on, and the one it falls back to when the tab that was showing
@@ -400,6 +410,7 @@ impl Default for UiState {
             print_backgrounds: false,
             update_fields_before_print: false,
             dictionary: Vec::new(),
+            auto_check_updates: true,
         }
     }
 }
@@ -623,6 +634,8 @@ pub struct WordApp {
     no_document: Option<u64>,
     /// Comment and reply text typed but not yet written to the document (#1348).
     pub(crate) comment_drafts: panes::CommentDrafts,
+    /// In-app auto-updater banner and About-dialog state.
+    pub update_ui: updater::UpdateUi,
 }
 
 /// The answer to "Do you want to save changes?" (`ui.saveChanges`).
@@ -720,6 +733,7 @@ impl WordApp {
             recovery_seen: false,
             no_document: None,
             comment_drafts: Default::default(),
+            update_ui: updater::UpdateUi::default(),
         }
     }
 
@@ -2006,6 +2020,7 @@ impl WordApp {
             self.ctx = Some(ctx.clone());
         }
         self.poll_printing(ctx);
+        self.update_ui.poll(self.services.updater.as_ref(), ctx);
         self.drain_control(ctx);
         zotero::poll(self, ctx);
         read_aloud::poll(self, ctx);
@@ -2220,12 +2235,14 @@ impl WordApp {
             // No document open (#1129): the ribbon greyed out but for Help, and no page.
             chrome::title_bar(self, ui);
             ribbon::show(self, ui);
+            updater::show_banner(self, ui);
             chrome::status_bar(self, ui);
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |_| {});
         } else {
             chrome::title_bar(self, ui);
             if !self.session.view.focus_mode {
                 ribbon::show(self, ui);
+                updater::show_banner(self, ui);
                 chrome::status_bar(self, ui);
                 panes::show(self, ui);
             }
@@ -2334,12 +2351,13 @@ impl WordApp {
         for (name, bytes) in files {
             let lower = name.to_ascii_lowercase();
             let img = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".wmf", ".emf"].iter().any(|e| lower.ends_with(e));
-            // Any recipient file ends the pending picker request, so a later .txt drop opens normally.
+            // Any recipient file ends the pending picker request, so a later .txt or .docx drop opens normally.
             let asked = std::mem::take(&mut self.recipient_list_pending);
             let list = lower.ends_with(".csv") || lower.ends_with(".tsv") || (lower.ends_with(".txt") && asked);
             let sheet = wordcraft_engine::cmd::mailings::is_spreadsheet_name(&lower);
-            self.recipient_list_pending = asked && !list && !sheet;
-            let r = if sheet {
+            let docx_list = asked && (lower.ends_with(".docx") || lower.ends_with(".docm") || lower.ends_with(".dotx") || lower.ends_with(".dotm"));
+            self.recipient_list_pending = asked && !list && !sheet && !docx_list;
+            let r = if sheet || docx_list {
                 self.load_recipients(json!({"path": name, "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)}))
             } else if wordcraft_fonts::is_font_file_name(&lower) {
                 self.run("font.add", json!({"name": name, "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)}))
@@ -7686,6 +7704,50 @@ mod tests {
         a.run("ui.openRecipientList", json!({})).unwrap();
         a.run("format.bold", json!({})).unwrap();
         assert!(!a.recipient_list_pending);
+    }
+
+    /// Web: a `.docx` arriving through `drain_inbox` loads as recipients ONLY when
+    /// `recipient_list_pending` is true; otherwise it opens as a normal Word document.
+    #[test]
+    fn docx_in_web_inbox_loads_recipients_only_when_requested() {
+        use std::sync::Arc;
+        use wordcraft_doc::table::{Cell, Row, Table};
+        use wordcraft_doc::{Block, Document};
+
+        let mut list_doc = Document::new();
+        let mut tbl = Table::new(2, 2, 300.0);
+        tbl.rows = vec![
+            Row {
+                props: Default::default(), cells: vec![Cell::with_text("Họ tên"), Cell::with_text("Thành phố")], controls: Default::default()
+            },
+            Row {
+                props: Default::default(), cells: vec![Cell::with_text("Nguyễn An"), Cell::with_text("Hà Nội")], controls: Default::default()
+            },
+        ];
+        list_doc.body = vec![Arc::new(Block::Table(tbl))];
+        let docx_bytes = wordcraft_engine::io::save_bytes("danh-sach.docx", &list_doc).unwrap();
+
+        let mut a = typed();
+        a.services.open_async = Some(Box::new(|_| {}));
+        let inbox: Inbox = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        a.services.inbox = Some(inbox.clone());
+
+        // Requested as recipient list (`recipient_list_pending == true`): loads recipients, keeps current doc.
+        assert_eq!(a.run("ui.openRecipientList", json!({})).unwrap(), json!({"pending": true}));
+        assert!(a.recipient_list_pending);
+        inbox.lock().unwrap().push(("danh-sach.docx".into(), docx_bytes.clone()));
+        a.drain_inbox();
+        assert!(!a.recipient_list_pending);
+        assert_eq!(a.session.merge.headers, vec!["Họ tên", "Thành phố"]);
+        assert_eq!(a.session.merge.rows, vec![vec!["Nguyễn An", "Hà Nội"]]);
+        assert!(body_text(&a).contains(UNSAVED), "current unsaved document stays open");
+
+        // Dropped / opened normally (`recipient_list_pending == false`): opens as a document (triggers SaveChanges on dirty doc).
+        inbox.lock().unwrap().push(("danh-sach.docx".into(), docx_bytes));
+        a.drain_inbox();
+        assert_eq!(prompt(&a), Some("saveChanges"), "normal .docx drop opens as a document");
+        a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+        assert!(body_text(&a).contains("Nguyễn An"), "the .docx opened as the active document");
     }
 
     /// Issue #859: lifting the pen jumped the view back to the caret, usually on page 1. Drawing
